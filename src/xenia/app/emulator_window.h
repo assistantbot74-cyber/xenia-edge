@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -393,6 +394,24 @@ class EmulatorWindow {
   // StopTitleAndReturnToList, or with DashboardIsHome, starts the dashboard in
   // place of the title. Returns true when the dashboard is on its way.
   bool StopTitleAndReturnHome();
+
+  // Reads disc_file on its own thread, as a floppy drive can be slow.
+  void WatchDiscFile();
+  // Matches the console's drive to |disc|, the image disc_file names.
+  void UpdateDisc(const std::filesystem::path& disc);
+  // Answers the dashboard's open tray in place of the file picker.
+  std::filesystem::path PickWatchedDisc();
+
+  std::thread disc_watch_thread_;
+  std::atomic<bool> disc_watch_running_ = {false};
+  // The rest is only touched on the UI thread.
+  std::filesystem::path disc_wanted_;
+  std::filesystem::path disc_failed_;
+  uint32_t disc_title_id_ = 0;
+  bool disc_loaded_ = false;
+  bool disc_changing_ = false;
+  bool disc_user_ejected_ = false;
+  std::chrono::steady_clock::time_point disc_drive_since_{};
 };
 
 }  // namespace app

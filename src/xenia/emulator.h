@@ -554,6 +554,13 @@ class Emulator {
   void ChangeDisc();
   // Takes whatever disc is in the drive out of it.
   void EjectDisc();
+  // Opens the tray of a system title's drive and empties it. Returns false when
+  // the drive can't be changed now. EndDiscChange closes the tray again.
+  bool BeginDiscChange();
+  // Puts the disc image at |path| in the open tray, unless |path| is empty, and
+  // closes it. Returns false when the image can't be mounted.
+  bool EndDiscChange(const std::filesystem::path& path);
+  bool is_changing_disc() const { return picking_disc_; }
   // Asked on the UI thread for the disc to put in the drive. An empty path
   // leaves it empty.
   using DiscPicker = std::function<std::filesystem::path()>;

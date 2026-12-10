@@ -948,6 +948,28 @@ void Emulator::ChangeDisc() {
   }
 }
 
+bool Emulator::BeginDiscChange() {
+  std::unique_lock<std::recursive_mutex> lock(launch_mutex_, std::try_to_lock);
+  if (!lock.owns_lock() || !UsesEmulatedDrive() ||
+      picking_disc_.exchange(true)) {
+    return false;
+  }
+  kernel_state_->smc()->SetTrayState(X_DVD_TRAY_STATE::OPEN);
+  EjectDisc();
+  return true;
+}
+
+bool Emulator::EndDiscChange(const std::filesystem::path& path) {
+  std::unique_lock<std::recursive_mutex> lock(launch_mutex_, std::try_to_lock);
+  bool inserted = true;
+  if (lock.owns_lock() && !path.empty() && UsesEmulatedDrive()) {
+    inserted = InsertDisc(path);
+  }
+  kernel_state_->smc()->SetTrayState(X_DVD_TRAY_STATE::CLOSED);
+  picking_disc_ = false;
+  return inserted;
+}
+
 void Emulator::EjectDisc() {
   {
     std::lock_guard<std::mutex> lock(inserted_disc_mutex_);

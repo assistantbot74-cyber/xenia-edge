@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -324,6 +325,16 @@ DEFINE_bool(disable_game_window_mouse, false,
             "Disables mouse interactions in the game window, including "
             "double-click to fullscreen, the right-click context menu and "
             "mouse input to the dashboard.",
+            "General");
+DEFINE_path(disc_file, "",
+            "File naming the disc in the console's drive, such as A:\\GAME.ID. "
+            "Its first line is the name of an image in disc_folder. Removing "
+            "the file ejects the disc. Empty turns this off.",
+            "General");
+DEFINE_path(disc_folder, "", "Folder of disc images for disc_file.", "General");
+DEFINE_bool(guide_returns_home, false,
+            "The guide button closes a running game and returns to the "
+            "dashboard.",
             "General");
 DEFINE_bool(offer_title_updates, false,
             "Offers to install a title update for a game when it's launched.",
@@ -637,6 +648,11 @@ std::unique_ptr<EmulatorWindow> EmulatorWindow::Create(
 EmulatorWindow::~EmulatorWindow() {
   library_fill_alive_->store(false);
   session_counts_.reset();
+
+  disc_watch_running_ = false;
+  if (disc_watch_thread_.joinable()) {
+    disc_watch_thread_.join();
+  }
 
   // Stop the gamepad poll thread and wait for it to exit; it touches members of
   // this window and Thread::reset() does not join.
@@ -1112,7 +1128,13 @@ void EmulatorWindow::OnEmulatorInitialized() {
 
   // The dashboard's open tray asks for a disc the way File > Open asks for a
   // title.
-  emulator_->set_disc_picker([this]() { return PickTitleFile(); });
+  emulator_->set_disc_picker([this]() {
+    return cvars::disc_file.empty() ? PickTitleFile() : PickWatchedDisc();
+  });
+  if (!cvars::disc_file.empty() && !disc_watch_thread_.joinable()) {
+    disc_watch_running_ = true;
+    disc_watch_thread_ = std::thread([this]() { WatchDiscFile(); });
+  }
 
   // File > Close of a title in its own process starts a new one for the list.
   if (cvars::target.empty() && !cvars::return_to_ui &&
@@ -2356,6 +2378,115 @@ bool EmulatorWindow::StopTitleAndReturnToList() {
     });
   }).detach();
   return true;
+}
+
+void EmulatorWindow::WatchDiscFile() {
+#if XE_PLATFORM_WIN32
+  // An empty floppy drive must not raise a system error box.
+  SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);
+#endif
+  const std::filesystem::path disc_file = cvars::disc_file;
+  const std::filesystem::path disc_folder = cvars::disc_folder;
+  const auto alive = library_fill_alive_;
+  std::filesystem::path disc;
+  int misses = 0;
+  while (disc_watch_running_) {
+    std::string name;
+    if (std::ifstream file(disc_file); file) {
+      std::getline(file, name);
+    }
+    std::erase_if(name, [](char c) { return c == ' ' || c == '\r'; });
+    const bool valid =
+        !name.empty() && name.size() <= 32 &&
+        std::all_of(name.begin(), name.end(), [](char c) {
+          return std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
+                 c == '_';
+        });
+    if (valid) {
+      misses = 0;
+      std::error_code ec;
+      const auto image = disc_folder / (name + ".iso");
+      disc = std::filesystem::exists(image, ec) ? image
+                                                : std::filesystem::path();
+    } else if (++misses >= 3) {
+      // One failed read of a floppy isn't its removal.
+      disc.clear();
+    }
+    app_context_.CallInUIThreadDeferred([this, alive, disc]() {
+      if (alive->load()) {
+        UpdateDisc(disc);
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+}
+
+void EmulatorWindow::UpdateDisc(const std::filesystem::path& disc) {
+  disc_wanted_ = disc;
+  if (disc.empty()) {
+    disc_user_ejected_ = false;
+    disc_failed_.clear();
+  }
+  if (!emulator_->is_title_open() || emulator_->is_relaunching()) {
+    disc_drive_since_ = {};
+    return;
+  }
+  if (!emulator_->UsesEmulatedDrive()) {
+    disc_drive_since_ = {};
+    disc_loaded_ = false;
+    if (disc_changing_) {
+      disc_changing_ = false;
+      emulator_->EndDiscChange({});
+    }
+    // Pulling the disc a running game came from forces the game out.
+    if (disc.empty() && disc_title_id_ &&
+        emulator_->title_id() == disc_title_id_) {
+      disc_title_id_ = 0;
+      StopTitleAndReturnHome();
+    }
+    return;
+  }
+  // The dashboard has the tray open itself.
+  if (emulator_->is_changing_disc() && !disc_changing_) {
+    return;
+  }
+  // Give a dashboard that just started time to listen for the tray.
+  const auto now = std::chrono::steady_clock::now();
+  if (disc_drive_since_ == std::chrono::steady_clock::time_point{}) {
+    disc_drive_since_ = now;
+  }
+  if (now - disc_drive_since_ < std::chrono::seconds(5)) {
+    return;
+  }
+  const auto wanted = disc_user_ejected_ ? std::filesystem::path() : disc;
+  if (disc_changing_) {
+    disc_changing_ = false;
+    if (!emulator_->EndDiscChange(wanted)) {
+      disc_failed_ = wanted;
+    }
+  } else {
+    const auto inserted = emulator_->inserted_disc();
+    const auto current = inserted ? inserted->path : std::filesystem::path();
+    if (current != wanted && (wanted.empty() || wanted != disc_failed_)) {
+      disc_changing_ = emulator_->BeginDiscChange();
+    }
+  }
+  const auto inserted = emulator_->inserted_disc();
+  disc_loaded_ = inserted.has_value();
+  if (inserted) {
+    disc_title_id_ = inserted->title_id;
+  }
+}
+
+std::filesystem::path EmulatorWindow::PickWatchedDisc() {
+  // Opening the tray with a disc in it ejects it until the floppy is pulled.
+  if (disc_loaded_) {
+    disc_loaded_ = false;
+    disc_user_ejected_ = true;
+    return {};
+  }
+  disc_user_ejected_ = false;
+  return disc_wanted_;
 }
 
 bool EmulatorWindow::StopTitleAndReturnHome() {
@@ -3992,6 +4123,16 @@ void EmulatorWindow::PollGamepads() {
         if (controller_states[user_index].first) {
           uint16_t buttons =
               controller_states[user_index].second.gamepad.buttons;
+          if (cvars::guide_returns_home && buttons == X_INPUT_GAMEPAD_GUIDE &&
+              previous_buttons[user_index] != X_INPUT_GAMEPAD_GUIDE) {
+            app_context_.CallInUIThread([this]() {
+              if (window_->HasFocus() && emulator_->is_title_open() &&
+                  !kernel::IsSystemTitle(emulator_->title_id())) {
+                StopTitleAndReturnHome();
+              }
+            });
+          }
+
           // Guide alone toggles the context menu, once per press.
           if (cvars::guide_button && buttons == X_INPUT_GAMEPAD_GUIDE &&
               previous_buttons[user_index] != X_INPUT_GAMEPAD_GUIDE) {
