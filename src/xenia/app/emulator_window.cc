@@ -2396,18 +2396,17 @@ void EmulatorWindow::WatchDiscFile() {
       std::getline(file, name);
     }
     std::erase_if(name, [](char c) { return c == ' ' || c == '\r'; });
-    const bool valid =
-        !name.empty() && name.size() <= 32 &&
-        std::all_of(name.begin(), name.end(), [](char c) {
-          return std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
-                 c == '_';
-        });
+    const bool valid = !name.empty() && name.size() <= 32 &&
+                       std::all_of(name.begin(), name.end(), [](char c) {
+                         return std::isalnum(static_cast<unsigned char>(c)) ||
+                                c == '-' || c == '_';
+                       });
     if (valid) {
       misses = 0;
       std::error_code ec;
       const auto image = disc_folder / (name + ".iso");
-      disc = std::filesystem::exists(image, ec) ? image
-                                                : std::filesystem::path();
+      disc =
+          std::filesystem::exists(image, ec) ? image : std::filesystem::path();
     } else if (++misses >= 3) {
       // One failed read of a floppy isn't its removal.
       disc.clear();
